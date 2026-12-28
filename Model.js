@@ -27,6 +27,54 @@ function parseMeminfo(text) {
   return out
 }
 
+// Installed memory sticks, from the MEMORY_DEVICE_n_* properties udev reads
+// out of the firmware tables. Empty slots have no size and are left out.
+function parseMemorySticks(text) {
+  var slots = {}
+  String(text).split("\n").forEach(function(line) {
+    var m = line.match(/^E: MEMORY_DEVICE_(\d+)_(\w+)=(.*)$/)
+    if (!m) return
+    if (!slots[m[1]]) slots[m[1]] = {}
+    slots[m[1]][m[2]] = m[3].trim()
+  })
+  return Object.keys(slots).map(Number).sort(function(a, b) { return a - b }).map(function(i) {
+    var d = slots[i]
+    var speed = Number(d.CONFIGURED_SPEED_MTS || d.SPEED_MTS) || 0
+    return {
+      slot: d.LOCATOR || "Slot " + i,
+      size: Number(d.SIZE) || 0,
+      type: d.TYPE || "",
+      speed: speed,
+      // MT/s times the bus width in bytes gives the peak in MB/s.
+      peakGBs: speed * (Number(d.DATA_WIDTH) || 64) / 8 / 1000,
+      maker: d.MANUFACTURER || "",
+      part: d.PART_NUMBER || ""
+    }
+  }).filter(function(s) { return s.size > 0 })
+}
+
+// What memory holds, in bytes. The parts add up to MemTotal.
+function memoryParts(mem) {
+  var total = mem.MemTotal || 0
+  var apps = mem.AnonPages || 0
+  var shared = mem.Shmem || 0
+  var free = mem.MemFree || 0
+  var cache = Math.max(0, (mem.Cached || 0) + (mem.Buffers || 0) + (mem.SReclaimable || 0) - shared)
+  return [
+    { label: "Apps", bytes: apps },
+    { label: "Shared memory", bytes: shared },
+    { label: "File cache (freed when needed)", bytes: cache },
+    { label: "Kernel and drivers", bytes: Math.max(0, total - apps - shared - cache - free) },
+    { label: "Free", bytes: free }
+  ]
+}
+
+// Share of the last 10 and 60 seconds that something waited for memory.
+function parsePressure(text) {
+  var m = String(text).match(/some avg10=([\d.]+) avg60=([\d.]+)/)
+  return m ? { avg10: Number(m[1]), avg60: Number(m[2]) } : null
+}
+
 function parseZram(text) {
   var f = String(text).trim().split(/\s+/).map(Number)
   if (f.length < 3 || isNaN(f[0])) return null
@@ -174,6 +222,29 @@ function topBy(procs, field, n) {
 function gpuBusyPercent(prevRc6Ms, curRc6Ms, dtMs) {
   if (dtMs <= 0 || prevRc6Ms < 0) return 0
   return Math.max(0, Math.min(100, 100 - (curRc6Ms - prevRc6Ms) / dtMs * 100))
+}
+
+// One CSV line from nvidia-smi; fields the driver can't read become NaN.
+function parseNvidia(line) {
+  var f = String(line).split(",").map(function(s) { return s.trim() })
+  if (f.length < 9) return null
+  var n = f.slice(1).map(function(s) { return parseFloat(s) })
+  return {
+    name: f[0].replace(/^NVIDIA\s+/, ""), busy: n[0], freq: n[1], maxFreq: n[2],
+    memUsed: n[3] * 1048576, memTotal: n[4] * 1048576, temp: n[5], watts: n[6], limit: n[7]
+  }
+}
+
+// Watts between two RAPL energy counters (microjoules), which wrap at maxUj.
+function energyWatts(prevUj, curUj, maxUj, dtMs) {
+  if (isNaN(prevUj) || isNaN(curUj) || dtMs <= 0) return NaN
+  var d = curUj - prevUj
+  if (d < 0) d += maxUj
+  return d >= 0 ? d / dtMs / 1000 : NaN
+}
+
+function formatWatts(w) {
+  return isNaN(w) ? "n/a" : w.toFixed(w < 10 ? 1 : 0) + " W"
 }
 
 function parseLoad(text) {
