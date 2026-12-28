@@ -14,6 +14,10 @@ Item {
   property real cpu: 0
   property real memUsed: 0
   property real memTotal: 0
+  property real memAvailable: 0
+  property var memParts: []
+  property var memSticks: []
+  property var memPressure: null
   property real swapUsed: 0
   property real swapTotal: 0
   property real zramOriginal: 0
@@ -41,6 +45,27 @@ Item {
   property real gpuMaxFreq: 0
   property var gpuHistory: []
   property var gpuFreqHistory: []
+
+  // NVIDIA card, read from nvidia-smi. It is the main GPU when present.
+  property bool hasNvidia: false
+  property var nvidia: null
+  property var nvBusyHistory: []
+  property var nvFreqHistory: []
+  property real _nvStartedAt: 0
+
+  // Power by source, in watts. NaN means it can't be read.
+  property var raplPaths: ({})
+  property bool raplBlocked: false
+  property real cpuWatts: NaN
+  property real coreWatts: NaN
+  property real igpuWatts: NaN
+  readonly property real gpuWatts: nvidia ? nvidia.watts : NaN
+  readonly property bool hasPower: !isNaN(cpuWatts) || !isNaN(gpuWatts)
+  readonly property real totalWatts: (isNaN(cpuWatts) ? 0 : cpuWatts) + (isNaN(gpuWatts) ? 0 : gpuWatts)
+  property var powerHistory: []
+  property var cpuWattsHistory: []
+  property var gpuWattsHistory: []
+  property var _prevEnergy: null
 
   property string load: ""
   property int coreCount: coreUsage.length
@@ -80,6 +105,41 @@ Item {
     return t === "" ? NaN : Number(t)
   }
 
+  // Keeps one nvidia-smi streaming. On a laptop only while the panel is open,
+  // because polling would stop the card from powering down.
+  function updateNvidia(now) {
+    var want = root.hasNvidia && (root.batPath === "" || root.processesActive)
+    if (!want) {
+      if (nvProc.running) nvProc.running = false
+      root.nvidia = null
+    } else if (!nvProc.running && now - root._nvStartedAt > 10000) {
+      root._nvStartedAt = now
+      nvProc.running = true
+    }
+    var g = root.nvidia
+    if (!g) return
+    root.nvBusyHistory = Model.push(root.nvBusyHistory, g.busy || 0, root.historyLength)
+    root.nvFreqHistory = Model.push(root.nvFreqHistory, g.freq || 0, root.historyLength)
+  }
+
+  function updatePower() {
+    if (root.raplPaths["package-0"]) {
+      var cur = { at: Date.now(), pkg: readNumber(raplPkg), core: readNumber(raplCore), uncore: readNumber(raplUncore) }
+      var p = root._prevEnergy
+      if (p) {
+        var dt = cur.at - p.at
+        root.cpuWatts = Model.energyWatts(p.pkg, cur.pkg, readNumber(raplPkgMax), dt)
+        root.coreWatts = Model.energyWatts(p.core, cur.core, readNumber(raplCoreMax), dt)
+        root.igpuWatts = Model.energyWatts(p.uncore, cur.uncore, readNumber(raplUncoreMax), dt)
+      }
+      root._prevEnergy = cur
+    }
+    if (!root.hasPower) return
+    root.powerHistory = Model.push(root.powerHistory, root.totalWatts, root.historyLength)
+    root.cpuWattsHistory = Model.push(root.cpuWattsHistory, root.cpuWatts || 0, root.historyLength)
+    root.gpuWattsHistory = Model.push(root.gpuWattsHistory, root.gpuWatts || 0, root.historyLength)
+  }
+
   function tick() {
     statFile.reload()
     var cur = Model.parseCpu(statFile.text())
@@ -93,7 +153,10 @@ Item {
     memFile.reload()
     var mem = Model.parseMeminfo(memFile.text())
     root.memTotal = mem.MemTotal || 0
-    root.memUsed = root.memTotal - (mem.MemAvailable || 0)
+    root.memAvailable = mem.MemAvailable || 0
+    root.memUsed = root.memTotal - root.memAvailable
+    root.memParts = Model.memoryParts(mem)
+    root.memPressure = Model.parsePressure(readText(pressureFile))
     root.swapTotal = mem.SwapTotal || 0
     root.swapUsed = root.swapTotal - (mem.SwapFree || 0)
 
@@ -141,6 +204,9 @@ Item {
       root.gpuFreqHistory = Model.push(root.gpuFreqHistory, root.gpuFreq, root.historyLength)
     }
 
+    updateNvidia(now)
+    updatePower()
+
     root.load = Model.parseLoad(readText(loadFile))
 
     if (root.batPath !== "") {
@@ -168,6 +234,7 @@ Item {
 
   FileView { id: statFile; path: "/proc/stat"; blockLoading: true }
   FileView { id: memFile; path: "/proc/meminfo"; blockLoading: true }
+  FileView { id: pressureFile; path: "/proc/pressure/memory"; blockLoading: true }
   FileView { id: zramFile; path: "/sys/block/zram0/mm_stat"; blockLoading: true }
   FileView { id: netFile; path: "/proc/net/dev"; blockLoading: true }
   FileView { id: diskFile; path: "/proc/diskstats"; blockLoading: true }
@@ -179,6 +246,64 @@ Item {
   FileView { id: gpuAct; path: root.gpuPath !== "" ? root.gpuPath + "/gt_act_freq_mhz" : ""; blockLoading: true }
   FileView { id: gpuMax; path: root.gpuPath !== "" ? root.gpuPath + "/gt_max_freq_mhz" : ""; blockLoading: true }
   FileView { id: tempFile; path: root.tempPath; blockLoading: true }
+
+  FileView { id: raplPkg; path: root.raplPaths["package-0"] ? root.raplPaths["package-0"] + "/energy_uj" : ""; blockLoading: true }
+  FileView { id: raplPkgMax; path: root.raplPaths["package-0"] ? root.raplPaths["package-0"] + "/max_energy_range_uj" : ""; blockLoading: true }
+  FileView { id: raplCore; path: root.raplPaths["core"] ? root.raplPaths["core"] + "/energy_uj" : ""; blockLoading: true }
+  FileView { id: raplCoreMax; path: root.raplPaths["core"] ? root.raplPaths["core"] + "/max_energy_range_uj" : ""; blockLoading: true }
+  FileView { id: raplUncore; path: root.raplPaths["uncore"] ? root.raplPaths["uncore"] + "/energy_uj" : ""; blockLoading: true }
+  FileView { id: raplUncoreMax; path: root.raplPaths["uncore"] ? root.raplPaths["uncore"] + "/max_energy_range_uj" : ""; blockLoading: true }
+
+  Process {
+    id: findSticks
+    command: ["udevadm", "info", "/sys/devices/virtual/dmi/id"]
+    stdout: StdioCollector {
+      onStreamFinished: root.memSticks = Model.parseMemorySticks(text)
+    }
+  }
+
+  // Finds the CPU energy counters. The kernel makes them root-only by default.
+  Process {
+    id: findRapl
+    command: ["sh", "-c",
+      "for d in /sys/class/powercap/intel-rapl:*; do [ -e $d/energy_uj ] || continue; " +
+      "if [ -r $d/energy_uj ]; then echo \"$(cat $d/name) $d\"; else echo blocked; fi; done"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var found = {}
+        var blocked = false
+        text.trim().split("\n").forEach(function(line) {
+          var f = line.split(" ")
+          if (f[0] === "blocked") blocked = true
+          else if (f.length === 2 && !found[f[0]]) found[f[0]] = f[1]
+        })
+        root.raplPaths = found
+        root.raplBlocked = blocked && !found["package-0"]
+      }
+    }
+  }
+
+  Process {
+    id: nvProc
+    command: ["nvidia-smi", "-i", "0",
+      "--query-gpu=name,utilization.gpu,clocks.gr,clocks.max.gr,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+      "--format=csv,noheader,nounits", "-lms", String(root.interval)]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var g = Model.parseNvidia(line)
+        if (g) root.nvidia = g
+      }
+    }
+    onExited: root.nvidia = null
+  }
+
+  Process {
+    id: findNvidia
+    command: ["sh", "-c", "[ -e /proc/driver/nvidia/version ] && command -v nvidia-smi"]
+    stdout: StdioCollector {
+      onStreamFinished: root.hasNvidia = text.trim() !== ""
+    }
+  }
 
   // Locates the CPU package sensor by name.
   Process {
@@ -231,6 +356,7 @@ Item {
         var lines = text.trim().split("\n")
         root.batFiles = lines.slice(1)
         root.batPath = lines[0] || ""
+        findNvidia.running = true
       }
     }
   }
@@ -265,5 +391,7 @@ Item {
     findTemp.running = true
     findBattery.running = true
     findGpu.running = true
+    findRapl.running = true
+    findSticks.running = true
   }
 }

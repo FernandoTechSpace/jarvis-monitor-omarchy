@@ -16,6 +16,21 @@ Panel {
   readonly property var barIdentity: hostWidget || root
 
   readonly property var c: collector
+  readonly property var nv: c ? c.nvidia : null
+
+  // Everything that reports its own power draw, as rows for the detail view.
+  readonly property var powerSources: {
+    if (!c) return []
+    var rows = []
+    if (nv) rows.push({ label: nv.name, watts: nv.watts })
+    if (!isNaN(c.cpuWatts)) {
+      var rest = c.cpuWatts - (c.coreWatts || 0) - (c.igpuWatts || 0)
+      if (!isNaN(c.coreWatts)) rows.push({ label: "CPU cores", watts: c.coreWatts })
+      if (!isNaN(c.igpuWatts)) rows.push({ label: "Integrated graphics", watts: c.igpuWatts })
+      rows.push({ label: isNaN(c.coreWatts) ? "CPU" : "Rest of the CPU chip", watts: Math.max(0, rest) })
+    }
+    return rows
+  }
 
   readonly property color fg: bar ? bar.foreground : Color.foreground
   readonly property color dim: Qt.darker(fg, 1.4)
@@ -29,7 +44,7 @@ Panel {
     { id: "network", title: "Network" },
     { id: "diskio", title: "Disk I/O" },
     { id: "storage", title: "Storage" },
-    { id: "battery", title: "Battery" },
+    { id: "power", title: c && c.hasBattery ? "Battery" : "Power" },
     { id: "processes", title: "Processes" }
   ]
   readonly property int columns: 3
@@ -142,9 +157,10 @@ Panel {
           Card {
             index: 3
             title: "GPU"
-            value: c && c.hasGpu ? Model.formatPercent(c.gpuBusy) : "n/a"
-            sub: c && c.hasGpu ? Math.round(c.gpuFreq) + " / " + Math.round(c.gpuMaxFreq) + " MHz" : "No GPU stats"
-            history: c ? c.gpuHistory : []
+            value: root.nv ? Model.formatPercent(root.nv.busy) : c && c.hasGpu ? Model.formatPercent(c.gpuBusy) : "n/a"
+            sub: root.nv ? Model.formatTemp(root.nv.temp) + "C  ·  " + Model.formatBytes(root.nv.memUsed) + " of " + Model.formatBytes(root.nv.memTotal)
+              : c && c.hasGpu ? Math.round(c.gpuFreq) + " / " + Math.round(c.gpuMaxFreq) + " MHz" : "No GPU stats"
+            history: !c ? [] : root.nv ? c.nvBusyHistory : c.gpuHistory
           }
 
           Card {
@@ -177,10 +193,14 @@ Panel {
 
           Card {
             index: 7
-            title: "Battery"
-            value: c && c.hasBattery ? Model.formatPercent(c.batPercent) : "none"
-            sub: c && c.hasBattery ? c.batStatus + "  ·  " + c.batWatts.toFixed(1) + " W" : ""
+            title: c && c.hasBattery ? "Battery" : "Power"
+            value: !c ? "--" : c.hasBattery ? Model.formatPercent(c.batPercent) : c.hasPower ? Model.formatWatts(c.totalWatts) : "n/a"
+            sub: !c ? "" : c.hasBattery ? c.batStatus + "  ·  " + c.batWatts.toFixed(1) + " W"
+              : c.hasPower ? "CPU " + Model.formatWatts(c.cpuWatts) + "  ·  GPU " + Model.formatWatts(c.gpuWatts) : "No power sensors"
             fraction: c && c.hasBattery ? c.batPercent / 100 : -1
+            history: c ? c.powerHistory : []
+            autoScale: true
+            graphMax: 100
           }
 
           Card {
@@ -303,7 +323,76 @@ Panel {
               MetricSection {
                 title: "RAM"
                 value: c ? Model.formatBytes(c.memUsed) + " / " + Model.formatBytes(c.memTotal) : "--"
+                detail: c ? Model.formatBytes(c.memAvailable) + " available"
+                  + (c.memPressure ? "  ·  waiting for memory " + c.memPressure.avg10.toFixed(1) + "% of the last 10 s" : "") : ""
                 history: c ? c.memHistory : []
+              }
+
+              SectionTitle {
+                visible: !!c && c.memSticks.length > 0
+                text: "STICKS"
+              }
+
+              Grid {
+                id: stickGrid
+                visible: !!c && c.memSticks.length > 0
+                width: parent.width
+                columns: 2
+                columnSpacing: Style.space(14)
+                rowSpacing: Style.space(10)
+
+                Repeater {
+                  model: c ? c.memSticks : []
+
+                  Column {
+                    id: stick
+                    required property var modelData
+                    width: (stickGrid.width - stickGrid.columnSpacing) / 2
+                    spacing: Style.space(2)
+
+                    Repeater {
+                      model: [
+                        { text: stick.modelData.slot, color: root.dim },
+                        { text: Model.formatBytes(stick.modelData.size) + " " + stick.modelData.type + "  ·  "
+                          + stick.modelData.speed + " MT/s  ·  up to " + stick.modelData.peakGBs.toFixed(1) + " GB/s", color: root.fg },
+                        { text: stick.modelData.maker + "  " + stick.modelData.part, color: root.dim }
+                      ]
+
+                      Text {
+                        required property var modelData
+                        width: stick.width
+                        text: modelData.text
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: modelData.color
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                      }
+                    }
+                  }
+                }
+              }
+
+              SectionTitle { text: "WHAT IS USING IT" }
+
+              Repeater {
+                model: c ? c.memParts : []
+
+                UsageBar {
+                  required property var modelData
+                  width: detailColumn.width
+                  label: modelData.label
+                  fraction: c && c.memTotal > 0 ? modelData.bytes / c.memTotal : 0
+                  warn: false
+                  valueText: Model.formatBytes(modelData.bytes) + "  ·  " + Model.formatPercent(fraction * 100)
+                }
+              }
+
+              ProcessList {
+                width: parent.width
+                title: "TOP APPS"
+                rows: c ? c.topMem.slice(0, 5) : []
+                byMemory: true
               }
 
               SectionTitle { text: "SWAP" }
@@ -344,14 +433,42 @@ Panel {
               spacing: Style.space(12)
 
               MetricSection {
-                title: "Busy"
+                visible: root.nv !== null
+                title: root.nv ? root.nv.name : ""
+                value: root.nv ? Model.formatPercent(root.nv.busy) : ""
+                detail: root.nv ? Model.formatTemp(root.nv.temp) + "C  ·  " + Model.formatWatts(root.nv.watts)
+                  + " of " + Model.formatWatts(root.nv.limit) : ""
+                history: c ? c.nvBusyHistory : []
+              }
+
+              UsageBar {
+                visible: root.nv !== null
+                width: parent.width
+                label: "Video memory"
+                fraction: root.nv && root.nv.memTotal > 0 ? root.nv.memUsed / root.nv.memTotal : 0
+                valueText: root.nv ? Model.formatBytes(root.nv.memUsed) + " / " + Model.formatBytes(root.nv.memTotal) : ""
+              }
+
+              MetricSection {
+                visible: root.nv !== null
+                title: "Clock"
+                value: root.nv ? Math.round(root.nv.freq) + " MHz" : ""
+                detail: root.nv ? "Max " + Math.round(root.nv.maxFreq) + " MHz" : ""
+                history: c ? c.nvFreqHistory : []
+                graphMax: root.nv && root.nv.maxFreq > 0 ? root.nv.maxFreq : 3000
+              }
+
+              MetricSection {
+                visible: !!c && (c.hasGpu || !root.nv)
+                title: root.nv ? "Integrated graphics" : "Busy"
                 value: c && c.hasGpu ? Model.formatPercent(c.gpuBusy) : "n/a"
                 detail: "Estimated from the time the GPU is not in RC6 power-down (no privileges needed)."
                 history: c ? c.gpuHistory : []
               }
 
               MetricSection {
-                title: "Frequency"
+                visible: !!c && (c.hasGpu || !root.nv)
+                title: root.nv ? "Integrated graphics frequency" : "Frequency"
                 value: c && c.hasGpu ? Math.round(c.gpuFreq) + " MHz" : "n/a"
                 detail: c && c.hasGpu ? "Max " + Math.round(c.gpuMaxFreq) + " MHz" : ""
                 history: c ? c.gpuFreqHistory : []
@@ -467,20 +584,11 @@ Panel {
 
             Column {
               width: parent.width
-              visible: root.view === "battery"
+              visible: root.view === "power"
               spacing: Style.space(12)
 
-              Text {
-                visible: !(c && c.hasBattery)
-                text: "No battery detected."
-                textFormat: Text.PlainText
-                color: root.fg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-              }
-
               UsageBar {
-                visible: c && c.hasBattery
+                visible: !!c && c.hasBattery
                 width: parent.width
                 label: c ? c.batStatus : ""
                 fraction: c ? c.batPercent / 100 : 0
@@ -488,12 +596,74 @@ Panel {
               }
 
               MetricSection {
-                visible: c && c.hasBattery
-                title: "Power draw"
+                visible: !!c && c.hasBattery
+                title: "Battery power"
                 value: c ? c.batWatts.toFixed(1) + " W" : "--"
                 history: c ? c.batHistory : []
                 autoScale: true
                 graphMax: 20
+              }
+
+              MetricSection {
+                visible: !!c && c.hasPower
+                title: "Total measured"
+                value: c && c.hasPower ? Model.formatWatts(c.totalWatts) : "n/a"
+                detail: "CPU and graphics card only. Motherboard, memory, drives, fans and monitors have no sensor."
+                history: c ? c.powerHistory : []
+                autoScale: true
+                graphMax: 100
+              }
+
+              SectionTitle {
+                visible: root.powerSources.length > 0
+                text: "BY SOURCE"
+              }
+
+              Repeater {
+                model: root.powerSources
+
+                UsageBar {
+                  required property var modelData
+                  width: detailColumn.width
+                  label: modelData.label
+                  fraction: c && c.totalWatts > 0 && !isNaN(modelData.watts) ? modelData.watts / c.totalWatts : 0
+                  warn: false
+                  valueText: Model.formatWatts(modelData.watts) + "  ·  " + Model.formatPercent(fraction * 100)
+                }
+              }
+
+              Row {
+                visible: !!c && c.hasPower
+                width: parent.width
+                spacing: Style.space(14)
+
+                Repeater {
+                  model: [
+                    { title: "CPU", watts: c ? c.cpuWatts : NaN, hist: c ? c.cpuWattsHistory : [] },
+                    { title: "GPU", watts: c ? c.gpuWatts : NaN, hist: c ? c.gpuWattsHistory : [] }
+                  ]
+
+                  MetricSection {
+                    required property var modelData
+                    width: (parent.width - Style.space(14)) / 2
+                    title: modelData.title
+                    value: Model.formatWatts(modelData.watts)
+                    history: modelData.hist
+                    autoScale: true
+                    graphMax: 100
+                  }
+                }
+              }
+
+              Text {
+                visible: !!c && c.raplBlocked
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: "CPU power is readable only by root on this system. The README explains how to allow it."
+                textFormat: Text.PlainText
+                color: root.fg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
               }
             }
 
@@ -663,6 +833,7 @@ Panel {
     property string label: ""
     property string valueText: ""
     property real fraction: 0
+    property bool warn: true
 
     spacing: Style.space(3)
 
@@ -697,7 +868,7 @@ Panel {
       Rectangle {
         width: parent.width * Math.max(0, Math.min(1, fraction))
         height: parent.height
-        color: fraction > 0.9 ? Color.urgent : Color.accent
+        color: warn && fraction > 0.9 ? Color.urgent : Color.accent
       }
     }
   }
